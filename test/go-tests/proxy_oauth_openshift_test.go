@@ -75,6 +75,23 @@ func TestParseLoginForm(t *testing.T) {
 	}
 }
 
+func TestParseLoginFormIDPSpecificAction(t *testing.T) {
+	t.Parallel()
+	body := []byte(`<html><form action="/login/htpasswd" method="post">
+	<input name="csrf" type="hidden" value="tok456">
+	</form></html>`)
+	action, csrf, err := parseLoginForm("https://oauth.example.com/login?then=%2Foauth%2Fauthorize", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if csrf != "tok456" {
+		t.Fatalf("csrf = %q", csrf)
+	}
+	if action != "https://oauth.example.com/login/htpasswd?then=%2Foauth%2Fauthorize" {
+		t.Fatalf("action = %q", action)
+	}
+}
+
 func TestParseGrantForm(t *testing.T) {
 	t.Parallel()
 	body := []byte(`<form action="approve">
@@ -198,6 +215,81 @@ func TestOpenShiftOAuthClient_ObtainIDToken(t *testing.T) {
 	}
 	if token != "eyJ.test.token" {
 		t.Fatalf("token = %q", token)
+	}
+}
+
+func TestOpenShiftOAuthClient_ObtainIDTokenAliasCallback(t *testing.T) {
+	const clientSecret = "test-client-secret"
+	var issuerURL, aliasURL string
+	var sawRedirectURI string
+
+	issuerMux := http.NewServeMux()
+	issuerMux.HandleFunc("/idp/auth/openshift", func(w http.ResponseWriter, r *http.Request) {
+		sawRedirectURI = r.URL.Query().Get("redirect_uri")
+		http.Redirect(w, r, issuerURL+"/login", http.StatusFound)
+	})
+	issuerMux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `<form action="/login"><input name="csrf" value="csrf-login"></form>`)
+			return
+		}
+		http.Redirect(w, r, aliasURL+"/oauth2/callback?code=auth-code-alias", http.StatusFound)
+	})
+	issuerMux.HandleFunc("/idp/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.Form.Get("redirect_uri") != aliasURL+"/oauth2/callback" {
+			http.Error(w, "bad redirect_uri", http.StatusBadRequest)
+			return
+		}
+		if r.Form.Get("code") != "auth-code-alias" {
+			http.Error(w, "bad code", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id_token":"eyJ.alias.token"}`)
+	})
+
+	issuerServer := httptest.NewTLSServer(issuerMux)
+	defer issuerServer.Close()
+	issuerURL = strings.TrimRight(issuerServer.URL, "/")
+
+	aliasMux := http.NewServeMux()
+	aliasMux.HandleFunc("/oauth2/callback", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	aliasServer := httptest.NewTLSServer(aliasMux)
+	defer aliasServer.Close()
+	aliasURL = strings.TrimRight(aliasServer.URL, "/")
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Transport:     issuerServer.Client().Transport,
+		Jar:           jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	oauth := &OpenShiftOAuthClient{http: client}
+	token, err := oauth.ObtainIDToken(context.Background(), OpenShiftOAuthConfig{
+		UIURL:        aliasURL,
+		IssuerURL:    issuerURL,
+		Username:     "kubeadmin",
+		Password:     "pass",
+		ClientSecret: clientSecret,
+	})
+	if err != nil {
+		t.Fatalf("ObtainIDToken: %v", err)
+	}
+	if token != "eyJ.alias.token" {
+		t.Fatalf("token = %q", token)
+	}
+	if sawRedirectURI != aliasURL+"/oauth2/callback" {
+		t.Fatalf("redirect_uri = %q, want alias callback", sawRedirectURI)
 	}
 }
 

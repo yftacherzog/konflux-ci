@@ -95,6 +95,42 @@ func TestNewDexConfig(t *testing.T) {
 		g.Expect(client.ID).To(gomega.Equal(OAuth2ProxyClientID))
 		g.Expect(client.SecretEnv).To(gomega.Equal("CLIENT_SECRET"))
 		g.Expect(client.Name).To(gomega.Equal("oauth2-proxy"))
+		g.Expect(client.RedirectURIs).To(gomega.Equal([]string{
+			"https://dex.example.com/oauth2/callback",
+		}))
+	})
+
+	t.Run("adds oauth2-proxy redirect URIs for additional FQDNs", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+
+		endpoint := &url.URL{Scheme: "https", Host: "primary.example.com"}
+		params := &DexParams{}
+
+		config := NewDexConfig(endpoint, params, "alias-a.example.com", "alias-b.example.com:8443")
+
+		g.Expect(config.Issuer).To(gomega.Equal("https://primary.example.com/idp/"))
+		g.Expect(config.StaticClients[0].RedirectURIs).To(gomega.Equal([]string{
+			"https://primary.example.com/oauth2/callback",
+			"https://alias-a.example.com/oauth2/callback",
+			"https://alias-b.example.com:8443/oauth2/callback",
+		}))
+		g.Expect(config.Connectors).To(gomega.BeEmpty())
+	})
+
+	t.Run("normalizes primary oauth2-proxy callback when additional FQDNs are set", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+
+		endpoint := &url.URL{Scheme: "https", Host: "Example.COM:443"}
+		params := &DexParams{}
+
+		config := NewDexConfig(endpoint, params, "alias.example.com")
+
+		// Issuer keeps the raw endpoint spelling; only the oauth2-proxy callback is normalized.
+		g.Expect(config.Issuer).To(gomega.Equal("https://Example.COM:443/idp/"))
+		g.Expect(config.StaticClients[0].RedirectURIs).To(gomega.Equal([]string{
+			"https://example.com/oauth2/callback",
+			"https://alias.example.com/oauth2/callback",
+		}))
 	})
 
 	t.Run("configures public CLI client", func(t *testing.T) {

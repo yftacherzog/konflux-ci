@@ -18,8 +18,9 @@ package dex
 
 import (
 	"fmt"
-
+	"net"
 	"net/url"
+	"strings"
 
 	"k8s.io/utils/ptr"
 )
@@ -102,10 +103,28 @@ type DexParams struct {
 // This configuration uses Kubernetes storage, HTTPS with TLS, an oauth2-proxy
 // confidential client, and a public CLI client for kubectl and other OIDC tools.
 // endpoint is the base URL for the Dex issuer (e.g., https://dex.example.com).
-func NewDexConfig(endpoint *url.URL, params *DexParams) *Config {
+// additionalFQDNs are optional alternate UI hostnames; each adds an oauth2-proxy
+// client redirect URI (https://<fqdn>/oauth2/callback). The Dex issuer and
+// connector callbacks remain tied to endpoint only.
+//
+// When additionalFQDNs are set, oauth2-proxy builds callbacks from the browser
+// Host header (lowercased, default HTTPS port omitted). The primary oauth2-proxy
+// redirect URI is normalized the same way so Dex's exact redirect_uri match
+// succeeds. Issuer and connector callback URLs keep the raw endpoint string.
+func NewDexConfig(endpoint *url.URL, params *DexParams, additionalFQDNs ...string) *Config {
 	baseURL := endpoint.String()
 
 	defaultRedirectURI := fmt.Sprintf("%s/idp/callback", baseURL)
+	oauth2ProxyRedirectURIs := make([]string, 0, 1+len(additionalFQDNs))
+	primaryOAuth2Callback := fmt.Sprintf("%s/oauth2/callback", baseURL)
+	if len(additionalFQDNs) > 0 {
+		primaryOAuth2Callback = fmt.Sprintf("https://%s/oauth2/callback", normalizeCallbackHost(endpoint.Host))
+	}
+	oauth2ProxyRedirectURIs = append(oauth2ProxyRedirectURIs, primaryOAuth2Callback)
+	for _, fqdn := range additionalFQDNs {
+		oauth2ProxyRedirectURIs = append(oauth2ProxyRedirectURIs,
+			fmt.Sprintf("https://%s/oauth2/callback", fqdn))
+	}
 
 	// Start with provided connectors, setting default RedirectURI if not provided
 	connectors := make([]Connector, len(params.Connectors))
@@ -180,12 +199,10 @@ func NewDexConfig(endpoint *url.URL, params *DexParams) *Config {
 		},
 		StaticClients: []Client{
 			{
-				ID:        OAuth2ProxyClientID,
-				SecretEnv: "CLIENT_SECRET",
-				Name:      "oauth2-proxy",
-				RedirectURIs: []string{
-					fmt.Sprintf("%s/oauth2/callback", baseURL),
-				},
+				ID:           OAuth2ProxyClientID,
+				SecretEnv:    "CLIENT_SECRET",
+				Name:         "oauth2-proxy",
+				RedirectURIs: oauth2ProxyRedirectURIs,
 			},
 			{
 				ID:           CLIClientID,
@@ -201,4 +218,22 @@ func NewDexConfig(endpoint *url.URL, params *DexParams) *Config {
 			HTTP: "0.0.0.0:5558",
 		},
 	}
+}
+
+// normalizeCallbackHost lowercases a host[:port] value and strips the default
+// HTTPS port so it matches browser / X-Forwarded-Host spelling of callbacks.
+func normalizeCallbackHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	host = strings.ToLower(host)
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return host
+	}
+	if port == "443" {
+		return h
+	}
+	return net.JoinHostPort(h, port)
 }
